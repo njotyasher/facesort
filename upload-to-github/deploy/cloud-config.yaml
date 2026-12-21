@@ -17,5 +17,6 @@ package_upgrade: true
 packages: [docker.io, docker-compose-v2, docker-buildx, git, ufw, unattended-upgrades, curl]
 ssh_pwauth: false
 runcmd:
-  - git clone --depth 1 https://github.com/njotyasher/facesort.git /opt/facesort
+  - git clone --depth 1 https://github.com/njotyasher/facesort.git /opt/facesort-src
+  - if [ -d /opt/facesort-src/upload-to-github ]; then ln -sfn /opt/facesort-src/upload-to-github /opt/facesort; else ln -sfn /opt/facesort-src /opt/facesort; fi
   - bash /opt/facesort/deploy/setup.sh
