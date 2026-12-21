@@ -1,0 +1,23 @@
+{
+	servers {
+		timeouts {
+			read_header 15s
+			idle 2m
+		}
+	}
+}
+
+{$FACESORT_SITE} {
+	# big photo batches, but nothing silly
+	request_body {
+		max_size 400MB
+	}
+	reverse_proxy facesort:8000 {
+		# send downloads to the visitor as they are made (no waiting, no memory spikes)
+		flush_interval -1
+	}
+	header {
+		-Server
+		Strict-Transport-Security "max-age=63072000; includeSubDomains"
+	}
+}
