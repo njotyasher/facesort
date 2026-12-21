@@ -14,8 +14,12 @@ import logging
 import os
 import re
 import secrets
+import smtplib
+import threading
 import time
 import zipfile
+from email.message import EmailMessage
+from email.utils import formataddr
 from pathlib import Path
 
 import cv2
@@ -293,6 +297,7 @@ def _album_out(a) -> dict:
     return {
         "id": aid, "name": a["name"], "passcode": a["passcode"], "guests_can_edit": bool(a["guests_can_edit"]),
         "helpers_on": bool(a["helpers_on"]),
+        "message": a["message"] or "", "subject": a["subject"] or "",
         "created": a["created"], "expires": a["expires"],
         "photos": sum(st.values()), "done": st.get("done", 0),
         "queued": st.get("queued", 0) + st.get("processing", 0),
@@ -359,6 +364,10 @@ def update_album(aid: int, body: dict = Body(...), s: Session = Depends(session)
             c.execute("UPDATE albums SET guests_can_edit=? WHERE id=?", (int(bool(body["guests_can_edit"])), aid))
         if "helpers_on" in body:
             c.execute("UPDATE albums SET helpers_on=? WHERE id=?", (int(bool(body["helpers_on"])), aid))
+        if "message" in body:
+            c.execute("UPDATE albums SET message=? WHERE id=?", ((str(body["message"] or "").strip()[:500]) or None, aid))
+        if "subject" in body:
+            c.execute("UPDATE albums SET subject=? WHERE id=?", ((str(body["subject"] or "").replace("\n", " ").strip()[:120]) or None, aid))
         if "days" in body:
             d = int(body["days"] or 0)
             c.execute("UPDATE albums SET expires=? WHERE id=?", (time.time() + d * 86400 if d > 0 else None, aid))
@@ -485,10 +494,10 @@ def person(pid: int, s: Session = Depends(session)):
     if not p:
         raise HTTPException(404, "Person not found")
     need_album(s, p["album_id"])
-    return _person_detail(p, include_token=s.can_edit(p["album_id"]))
+    return _person_detail(p, include_token=s.can_edit(p["album_id"]), contacts=s.role == "owner")
 
 
-def _person_detail(p, include_token=False) -> dict:
+def _person_detail(p, include_token=False, contacts=False) -> dict:
     faces = db.q("""SELECT f.id, f.photo_id, f.quality, f.locked FROM faces f
                     WHERE f.person_id=? AND f.ignored=0 ORDER BY f.locked DESC, f.quality DESC""", p["id"])
     photos = db.q("""SELECT DISTINCT ph.id, ph.filename, ph.width, ph.height, ph.size FROM photos ph JOIN faces f ON f.photo_id=ph.id
@@ -502,7 +511,44 @@ def _person_detail(p, include_token=False) -> dict:
     if include_token:
         out["share_token"] = p["share_token"]
         out["share_pin"] = p["share_pin"]
+    if contacts:                       # only the owner sees how to reach people
+        out["phone"] = p["phone"]
+        out["email"] = p["email"]
+        out["sent_at"] = p["sent_at"]
     return out
+
+
+EMAIL_RE = re.compile(r"^[^@\s<>,;\"']+@[^@\s<>,;\"']+\.[a-zA-Z]{2,}$")
+
+
+def _clean_email(v) -> str | None:
+    v = str(v or "").strip()
+    if not v:
+        return None
+    if len(v) > 254 or not EMAIL_RE.match(v):
+        raise HTTPException(400, "That email address doesn't look right")
+    return v
+
+
+def _clean_phone(v) -> str | None:
+    """Store phones as +<country><number>. A number without a country code gets
+    the one set on the start-page settings (for example 237 for Cameroon)."""
+    raw = str(v or "").strip()
+    if not raw:
+        return None
+    digits = re.sub(r"\D", "", raw)
+    if raw.startswith("+"):
+        pass
+    elif raw.startswith("00"):
+        digits = digits[2:]
+    else:
+        cc = re.sub(r"\D", "", db.get_site("phone_cc", "") or "")
+        if not cc:
+            raise HTTPException(400, "Add the country code, for example +237 6…")
+        digits = cc + digits.lstrip("0")
+    if not 8 <= len(digits) <= 15:
+        raise HTTPException(400, "That phone number doesn't look right")
+    return "+" + digits
 
 
 @app.patch("/api/persons/{pid}")
@@ -514,6 +560,12 @@ def update_person(pid: int, body: dict = Body(...), s: Session = Depends(session
     with db.tx() as c:
         if "name" in body:
             c.execute("UPDATE persons SET name=? WHERE id=?", ((body["name"] or "").strip()[:60] or None, pid))
+        if "phone" in body:
+            need_owner(s)
+            c.execute("UPDATE persons SET phone=? WHERE id=?", (_clean_phone(body["phone"]), pid))
+        if "email" in body:
+            need_owner(s)
+            c.execute("UPDATE persons SET email=? WHERE id=?", (_clean_email(body["email"]), pid))
         if "pin" in body:
             pin = re.sub(r"\s+", "", str(body["pin"] or ""))
             if not re.fullmatch(r"\d{6,12}", pin):
@@ -529,8 +581,8 @@ def update_person(pid: int, body: dict = Body(...), s: Session = Depends(session
             if not c.execute("SELECT 1 FROM faces WHERE id=? AND person_id=?", (fid, pid)).fetchone():
                 raise HTTPException(400, "Pick one of this person's faces")
             c.execute("UPDATE persons SET cover_face_id=? WHERE id=?", (fid, pid))
-    r = db.q1("SELECT share_pin FROM persons WHERE id=?", pid)
-    return {"ok": True, "share_pin": r["share_pin"] if r else None}
+    r = db.q1("SELECT share_pin, phone, email FROM persons WHERE id=?", pid)
+    return {"ok": True, "share_pin": r["share_pin"], "phone": r["phone"], "email": r["email"]} if r else {"ok": True}
 
 
 @app.post("/api/persons/{pid}/merge")
@@ -903,16 +955,217 @@ def links_csv(aid: int, request: Request, s: Session = Depends(session)):
     base = _base_url(request)
     labels = _labels(aid)
     stats = _person_stats(aid)
-    rows = ["Name,Photos,Link,Password,Message"]
+    rows = ["Name,Photos,Phone,Email,Link,Password,Message"]
     for pid in sorted(stats, key=lambda k: labels[k].lower()):
-        p = db.q1("SELECT share_token, share_pin FROM persons WHERE id=?", pid)
-        link = f"{base}/s/{p['share_token']}"
-        msg = f"Your photos from {a['name']}: {link}  Password: {p['share_pin']}"
-        rows.append(",".join(_csv_cell(v) for v in (labels[pid], stats[pid]["photos"], link, p["share_pin"], msg)))
+        p = db.q1("SELECT * FROM persons WHERE id=?", pid)
+        msg = compose_message(a, p, labels[pid], base)
+        rows.append(",".join(_csv_cell(v) for v in (labels[pid], stats[pid]["photos"], p["phone"], p["email"],
+                                                    f"{base}/s/{p['share_token']}", p["share_pin"], msg)))
     data = "\ufeff" + "\r\n".join(rows) + "\r\n"
     return Response(data, media_type="text/csv; charset=utf-8",
                     headers={"Content-Disposition": f'attachment; filename="{_safe(a["name"])} - links and passwords.csv"',
                              "Cache-Control": "no-store"})
+
+
+# ------------------------------------------------- sending links to people
+DEFAULT_MESSAGE = "Here are your photos from {album}."
+DEFAULT_SUBJECT = "Your photos from {album}"
+
+
+def _fill(text: str, album: str, name: str) -> str:
+    return text.replace("{album}", album).replace("{name}", name)
+
+
+def compose_message(a, p, label: str, base: str) -> str:
+    """Your message first, then the link, then the password (always in that order)."""
+    named = bool(p["name"])
+    intro = _fill(a["message"] or DEFAULT_MESSAGE, a["name"], label if named else "")
+    intro = re.sub(r"\s+([,.!?])", r"\1", intro).strip()
+    if named and "{name}" not in (a["message"] or ""):
+        intro = f"Hi {label}! {intro}"
+    return f"{intro}\n\n{base}/s/{p['share_token']}\nPassword: {p['share_pin']}"
+
+
+@app.get("/api/albums/{aid}/contacts")
+def contacts(aid: int, request: Request, s: Session = Depends(session)):
+    """Everyone in the album with their contact details and ready-made message (owner only)."""
+    need_owner(s)
+    a = need_album(s, aid)
+    base = _base_url(request)
+    labels, stats = _labels(aid), _person_stats(aid)
+    out = []
+    for pid in sorted(stats, key=lambda k: (not db.q1("SELECT name FROM persons WHERE id=?", k)["name"], labels[k].lower())):
+        p = db.q1("SELECT * FROM persons WHERE id=?", pid)
+        out.append({"id": pid, "name": labels[pid], "named": bool(p["name"]), "photos": stats[pid]["photos"],
+                    "cover": _cover(pid, p["cover_face_id"]), "phone": p["phone"] or "", "email": p["email"] or "",
+                    "sent_at": p["sent_at"], "message": compose_message(a, p, labels[pid], base)})
+    return {"people": out, "message": a["message"] or DEFAULT_MESSAGE, "subject": a["subject"] or DEFAULT_SUBJECT,
+            "mail_ready": _mail_ready(), "phone_cc": db.get_site("phone_cc", "")}
+
+
+@app.post("/api/persons/{pid}/sent")
+def mark_sent(pid: int, s: Session = Depends(session)):
+    need_owner(s)
+    with db.tx() as c:
+        c.execute("UPDATE persons SET sent_at=? WHERE id=?", (time.time(), pid))
+    return {"ok": True}
+
+
+# email through the owner's own mail account (for example Gmail with an app password)
+def _mail_cfg() -> dict:
+    return {k: db.get_site("smtp_" + k, "") or "" for k in ("host", "port", "user", "pass", "from")}
+
+
+def _mail_ready() -> bool:
+    c = _mail_cfg()
+    return bool(c["host"] and c["user"] and c["pass"])
+
+
+def _smtp_connect():
+    """Log in to the owner's mail server, always over an encrypted connection."""
+    c = _mail_cfg()
+    port = int(c["port"] or 587)
+    if port == 465:
+        conn = smtplib.SMTP_SSL(c["host"], port, timeout=30)
+    else:
+        conn = smtplib.SMTP(c["host"], port, timeout=30)
+        conn.ehlo()
+        if conn.has_extn("starttls"):
+            conn.starttls()
+            conn.ehlo()
+        elif c["host"] not in ("localhost", "127.0.0.1"):
+            conn.close()
+            raise smtplib.SMTPException("no secure connection offered")
+    try:
+        conn.login(c["user"], c["pass"])
+    except (smtplib.SMTPAuthenticationError, smtplib.SMTPServerDisconnected) as e:
+        raise smtplib.SMTPAuthenticationError(535, str(e))
+    return conn
+
+
+def _smtp_send(to: str, subject: str, body: str, conn=None):
+    c = _mail_cfg()
+    msg = EmailMessage()
+    msg["From"] = formataddr((c["from"] or "FaceSort", c["user"]))
+    msg["To"] = to
+    msg["Subject"] = subject
+    msg.set_content(body + "\n\nThis link and password are only for you. Please don't share them.")
+    own = conn is None
+    if own:
+        conn = _smtp_connect()
+    try:
+        conn.send_message(msg)
+    finally:
+        if own:
+            conn.quit()
+
+
+@app.get("/api/mail")
+def mail_get(s: Session = Depends(session)):
+    need_owner(s)
+    c = _mail_cfg()
+    return {"host": c["host"], "port": c["port"] or "587", "user": c["user"], "from": c["from"],
+            "has_pass": bool(c["pass"]), "ready": _mail_ready()}
+
+
+@app.patch("/api/mail")
+def mail_set(body: dict = Body(...), s: Session = Depends(session)):
+    need_owner(s)
+    for k, n in (("host", 120), ("user", 254), ("from", 80)):
+        if k in body:
+            v = re.sub(r"[\r\n]", "", str(body[k] or "")).strip()[:n]
+            db.set_site("smtp_" + k, v or None)
+    if "port" in body:
+        port = str(body["port"] or "").strip()
+        if port and not port.isdigit():
+            raise HTTPException(400, "Use port 587 (or 465)")
+        db.set_site("smtp_port", port or None)
+    if body.get("pass"):                       # the password is never sent back
+        db.set_site("smtp_pass", re.sub(r"\s+", "", str(body["pass"]))[:200])
+    if body.get("clear_pass"):
+        db.set_site("smtp_pass", None)
+    return mail_get(s)
+
+
+@app.post("/api/mail/test")
+def mail_test(body: dict = Body(...), s: Session = Depends(session)):
+    need_owner(s)
+    if not _mail_ready():
+        raise HTTPException(400, "Fill in the email settings first")
+    to = _clean_email(body.get("to"))
+    try:
+        _smtp_send(to, "FaceSort test email", "It works! FaceSort can now send photo links by email.")
+    except Exception as e:
+        log.warning("test email failed: %s", e)
+        raise HTTPException(400, f"Couldn't send: {_mail_error(e)}")
+    return {"ok": True}
+
+
+def _mail_error(e: Exception) -> str:
+    if isinstance(e, smtplib.SMTPAuthenticationError):
+        return "the email or app password was not accepted"
+    if isinstance(e, (OSError, smtplib.SMTPConnectError)):
+        return "couldn't reach the mail server (check the server name and port)"
+    return "the mail server refused it"
+
+
+_sending: dict[int, dict] = {}
+SEND_PAUSE = float(os.getenv("FACESORT_SEND_PAUSE", "1.2"))
+
+
+@app.post("/api/albums/{aid}/send-email")
+def send_emails(aid: int, request: Request, body: dict = Body(...), s: Session = Depends(session)):
+    """Email every person (with an email address) their own link and password."""
+    need_owner(s)
+    a = need_album(s, aid)
+    if not _mail_ready():
+        raise HTTPException(400, "Set up email sending first")
+    st = _sending.get(aid)
+    if st and st.get("running"):
+        raise HTTPException(409, "Already sending")
+    only_new = bool(body.get("only_unsent", True))
+    base, labels, stats = _base_url(request), _labels(aid), _person_stats(aid)
+    todo = []
+    for pid in stats:
+        p = db.q1("SELECT * FROM persons WHERE id=?", pid)
+        if p["email"] and not (only_new and p["sent_at"]):
+            todo.append((pid, p["email"], compose_message(a, p, labels[pid], base),
+                         _fill(a["subject"] or DEFAULT_SUBJECT, a["name"], labels[pid])))
+    st = _sending[aid] = {"running": True, "total": len(todo), "sent": 0, "failed": 0, "error": ""}
+
+    def run():
+        conn = None
+        try:
+            conn = _smtp_connect()
+            for pid, to, body_text, subject in todo:
+                try:
+                    _smtp_send(to, subject, body_text, conn)
+                    with db.tx() as cx:
+                        cx.execute("UPDATE persons SET sent_at=? WHERE id=?", (time.time(), pid))
+                    st["sent"] += 1
+                except Exception as e:
+                    st["failed"] += 1
+                    st["error"] = _mail_error(e)
+                time.sleep(SEND_PAUSE)     # gentle pace so the mail provider doesn't block it
+        except Exception as e:
+            st["error"] = _mail_error(e)
+            st["failed"] = st["total"] - st["sent"]
+        finally:
+            st["running"] = False
+            try:
+                conn and conn.quit()
+            except Exception:
+                pass
+
+    threading.Thread(target=run, daemon=True).start()
+    return st
+
+
+@app.get("/api/albums/{aid}/send-email")
+def send_status(aid: int, s: Session = Depends(session)):
+    need_owner(s)
+    need_album(s, aid)
+    return _sending.get(aid) or {"running": False, "total": 0, "sent": 0, "failed": 0, "error": ""}
 
 
 # ---------------------------------------------------------- start page
@@ -942,6 +1195,7 @@ def site_info():
         "name": db.get_site("name", ""),
         "tagline": db.get_site("tagline", ""),
         "color": db.get_site("color", ""),
+        "phone_cc": db.get_site("phone_cc", ""),
         "logo": f"/api/site/logo?v={_stat_ver(logo)}" if logo.exists() else "",
         "hero": [f"/api/site/hero/{p.stem.split('_', 1)[1]}" for p in _hero_files()],
         "reviews": [dict(r) for r in reviews],
@@ -959,6 +1213,9 @@ def site_update(body: dict = Body(...), s: Session = Depends(session)):
         db.set_site("name", (str(body["name"] or "").strip()[:60]) or None)
     if "tagline" in body:
         db.set_site("tagline", (str(body["tagline"] or "").strip()[:120]) or None)
+    if "phone_cc" in body:
+        cc = re.sub(r"\D", "", str(body["phone_cc"] or ""))[:4]
+        db.set_site("phone_cc", cc or None)
     if "color" in body:
         c = str(body["color"] or "").strip()
         if c and not re.fullmatch(r"#[0-9a-fA-F]{6}", c):

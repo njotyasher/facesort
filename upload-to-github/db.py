@@ -108,7 +108,13 @@ def init() -> None:
         acols = {r["name"] for r in conn().execute("PRAGMA table_info(albums)")}
         if "helpers_on" not in acols:   # album passcode is for helpers only, and off until the owner turns it on
             conn().execute("ALTER TABLE albums ADD COLUMN helpers_on INTEGER NOT NULL DEFAULT 0")
+        for col, sql in (("message", "TEXT"), ("subject", "TEXT")):
+            if col not in {r["name"] for r in conn().execute("PRAGMA table_info(albums)")}:
+                conn().execute(f"ALTER TABLE albums ADD COLUMN {col} {sql}")
         cols = {r["name"] for r in conn().execute("PRAGMA table_info(persons)")}
+        for col in ("phone", "email", "sent_at"):
+            if col not in cols:   # how to reach this person, and when their link was last sent
+                conn().execute(f"ALTER TABLE persons ADD COLUMN {col} {'REAL' if col == 'sent_at' else 'TEXT'}")
         if "num" not in cols:
             conn().execute("ALTER TABLE persons ADD COLUMN num INTEGER")
         if "share_pin" not in cols:

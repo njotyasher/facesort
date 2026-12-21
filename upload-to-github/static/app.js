@@ -38,6 +38,11 @@ const I = {
   clock: '<svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
   wifi: '<svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><path d="M2 9a15 15 0 0 1 20 0M5 12.5a10 10 0 0 1 14 0M8.5 16a5 5 0 0 1 7 0"/><circle cx="12" cy="19.5" r="1" fill="currentColor"/></svg>',
   trash: '<svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg>',
+  sun: '<svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>',
+  moon: '<svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/></svg>',
+  send: '<svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M21 3L10 14M21 3l-7 18-4-7-7-4z"/></svg>',
+  mail: '<svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 7l9 6 9-6"/></svg>',
+  phone: '<svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="2" width="10" height="20" rx="2"/><path d="M11 18h2"/></svg>',
   refresh: '<svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg>',
 };
 
@@ -140,15 +145,31 @@ function readable(base, bg, target) {   // nudge a colour until text in it is ea
   return toHex(to);
 }
 const DARK = matchMedia("(prefers-color-scheme: dark)");
+// light / dark switch: "auto" follows the device; a tap picks light or dark on this device
+let THEME = "auto";
+try { THEME = localStorage.getItem("fs_theme") || "auto"; } catch {}
+const isDark = () => THEME === "dark" || (THEME === "auto" && DARK.matches);
+function setTheme(t) {
+  THEME = t;
+  const root = document.documentElement;
+  if (t === "auto") delete root.dataset.theme; else root.dataset.theme = t;
+  const meta = document.querySelector('meta[name="color-scheme"]');
+  if (meta) meta.content = t === "auto" ? "light dark" : t;
+  try { if (t === "auto") localStorage.removeItem("fs_theme"); else localStorage.setItem("fs_theme", t); } catch {}
+  $$("[data-theme-btn]").forEach((b) => { b.innerHTML = isDark() ? I.sun : I.moon; b.setAttribute("aria-label", isDark() ? "Switch to light mode" : "Switch to dark mode"); });
+  applyAccent(state.site && state.site.color);
+}
+const themeBtn = () => `<button class="icon-btn" data-theme-btn type="button" aria-label="${isDark() ? "Switch to light mode" : "Switch to dark mode"}">${isDark() ? I.sun : I.moon}</button>`;
+document.addEventListener("click", (e) => { if (e.target.closest("[data-theme-btn]")) setTheme(isDark() ? "light" : "dark"); });
 function applyAccent(hex) {
   const st = document.documentElement.style;
   ["--amber", "--amber-text", "--amber-big", "--amber-soft", "--amber-line"].forEach((p) => st.removeProperty(p));
   if (!/^#[0-9a-f]{6}$/i.test(hex || "")) return;
-  const base = hexRgb(hex), bg = DARK.matches ? [13, 17, 28] : [251, 250, 247], surf = DARK.matches ? [21, 26, 40] : [255, 255, 255];
+  const dk = isDark(), base = hexRgb(hex), bg = dk ? [13, 17, 28] : [251, 250, 247], surf = dk ? [21, 26, 40] : [255, 255, 255];
   st.setProperty("--amber", hex);
   st.setProperty("--amber-text", readable(base, bg, 4.6));
   st.setProperty("--amber-big", readable(base, bg, 3.2));
-  st.setProperty("--amber-soft", toHex(mixc(surf, base, DARK.matches ? .16 : .12)));
+  st.setProperty("--amber-soft", toHex(mixc(surf, base, dk ? .16 : .12)));
   st.setProperty("--amber-line", toHex(mixc(surf, base, .35)));
 }
 DARK.addEventListener?.("change", () => applyAccent(state.site && state.site.color));
@@ -477,7 +498,7 @@ function viewLogin() {
   const hero = site.hero && site.hero.length;
   app.innerHTML = `
   <div class="landing">
-    <header class="nav reveal">${brand("/")}<span class="pill">${I.lock} Private</span></header>
+    <header class="nav reveal">${brand("/")}<span class="row" style="gap:8px;flex-wrap:nowrap"><span class="pill">${I.lock} Private</span>${themeBtn()}</span></header>
     <div class="landing-grid">
       <div class="l-head">
         <h1 class="headline" aria-label="Every face. Every moment. Sorted."><span aria-hidden="true">${words.map((w, i) => `<span class="w" style="--i:${i}"><span>${w}</span></span>`).join(" ")}</span></h1>
@@ -525,7 +546,7 @@ function viewLogin() {
 async function viewAlbums() {
   if (state.me.role === "guest") return go(`/a/${state.me.album}`);
   app.innerHTML = `<div class="wrap"><div class="topbar">${brand()}
-      <div class="row" style="gap:8px"><button class="icon-btn" id="site" aria-label="Start page, branding and reviews">${I.gear}</button>
+      <div class="row" style="gap:8px">${themeBtn()}<button class="icon-btn" id="site" aria-label="Start page, branding and reviews">${I.gear}</button>
       <button class="btn small ghost" id="out">Sign out</button></div></div>
     <div class="row page-head"><div class="grow"><div class="eyebrow">Your events</div><h1>Albums</h1></div>
       <button class="btn primary" id="new" data-magnetic>${I.plus} New album</button></div>
@@ -599,16 +620,20 @@ async function upFile(url, file) {
 async function siteSheet(tab = "look") {
   const site = await loadSite();
   const reviews = await api("/api/reviews").catch(() => []);
+  const mail = await api("/api/mail").catch(() => ({}));
   const close = sheet(`<h3>Your start page</h3>
     <div class="tabs" role="tablist" style="margin:14px 0 4px">
       <button class="chip" data-t="look" aria-pressed="${tab === "look"}">Look</button>
       <button class="chip" data-t="photos" aria-pressed="${tab === "photos"}">Photos</button>
+      <button class="chip" data-t="email" aria-pressed="${tab === "email"}">Email</button>
       <button class="chip" data-t="reviews" aria-pressed="${tab === "reviews"}">Reviews${reviews.filter((r) => !r.approved).length ? ` · ${reviews.filter((r) => !r.approved).length} new` : ""}</button>
     </div>
     <div data-p="look" ${tab === "look" ? "" : "hidden"}>
       <form class="stack" id="lk" style="margin-top:12px">
         <label class="field"><span>Name shown at the top</span><input class="input" name="name" value="${esc(site.name)}" maxlength="60" placeholder="e.g. St. Mary's School"></label>
         <label class="field"><span>Short sentence under the headline</span><input class="input" name="tagline" value="${esc(site.tagline)}" maxlength="120" placeholder="Leave empty for the standard one"></label>
+        <label class="field"><span>Country code for phone numbers</span><input class="input" name="phone_cc" value="${esc(site.phone_cc || "")}" inputmode="numeric" maxlength="4" placeholder="e.g. 237 for Cameroon">
+          <small class="faint">Numbers typed without + get this code.</small></label>
         <label class="field"><span>Main colour</span><span class="row" style="text-transform:none;letter-spacing:0">
           <input type="color" name="color" value="${esc(site.color || "#E9A03B")}" class="color-in" aria-label="Main colour">
           <button type="button" class="btn small ghost" id="cdef">Use the standard colour</button></span></label>
@@ -626,6 +651,20 @@ async function siteSheet(tab = "look") {
       <div class="hero-thumbs">${site.hero.map((u) => `<div><img src="${esc(u)}" alt=""><button class="icon-btn" data-hx="${esc(u.split("/").pop())}" aria-label="Remove this photo">${I.trash}</button></div>`).join("")}
         ${site.hero.length < 6 ? `<button class="hero-add" id="hadd">${I.plus}<span>Add photo</span></button>` : ""}</div>
       <input type="file" id="hf" accept="image/*" multiple hidden>
+    </div>
+    <div data-p="email" ${tab === "email" ? "" : "hidden"}>
+      <p class="faint" style="margin:12px 0">Links are emailed from your own email account. With Gmail: turn on 2-Step Verification, then make an <b>App password</b> at myaccount.google.com/apppasswords and paste it below.</p>
+      <form class="stack" id="ml">
+        <label class="field"><span>Mail server</span><input class="input" name="host" value="${esc(mail.host || "smtp.gmail.com")}"></label>
+        <label class="field"><span>Port</span><input class="input" name="port" value="${esc(mail.port || "587")}" inputmode="numeric"></label>
+        <label class="field"><span>Your email address</span><input class="input" name="user" type="email" value="${esc(mail.user)}" autocomplete="off"></label>
+        <label class="field"><span>App password</span><input class="input" name="pass" type="password" autocomplete="new-password" placeholder="${mail.has_pass ? "Saved. Type a new one to change it" : "16 letters from Google"}"></label>
+        <label class="field"><span>Sender name</span><input class="input" name="from" value="${esc(mail.from || site.name || "")}" placeholder="e.g. St. Mary's School"></label>
+        <div class="error" id="mlerr"></div>
+        <button class="btn primary block">Save email settings</button>
+      </form>
+      <form class="row" id="mt" style="margin-top:12px;flex-wrap:nowrap"><input class="input" name="to" type="email" placeholder="Send a test to…" required><button class="btn">Test</button></form>
+      <p class="faint" style="margin-top:8px">${mail.ready ? "Email sending is ready." : "Not set up yet."}</p>
     </div>
     <div data-p="reviews" ${tab === "reviews" ? "" : "hidden"}>
       <p class="faint" style="margin:12px 0">Guests can rate their photos. Turn on the ones you want on your start page.</p>
@@ -649,9 +688,24 @@ async function siteSheet(tab = "look") {
       form.onsubmit = async (e) => {
         e.preventDefault();
         try {
-          await api("/api/site", { method: "PATCH", json: { name: form.name.value, tagline: form.tagline.value, color: form.color.value } });
+          await api("/api/site", { method: "PATCH", json: { name: form.name.value, tagline: form.tagline.value, color: form.color.value, phone_cc: form.phone_cc.value } });
           await loadSite(); c(); toast("Saved"); render();
         } catch (err) { $("#lkerr", el).textContent = err.message; }
+      };
+      $("#ml", el).onsubmit = async (e) => {
+        e.preventDefault();
+        const f = e.target;
+        try {
+          await api("/api/mail", { method: "PATCH", json: { host: f.host.value, port: f.port.value, user: f.user.value, pass: f.pass.value, from: f.from.value } });
+          toast("Email settings saved"); reopen("email");
+        } catch (err) { $("#mlerr", el).textContent = err.message; }
+      };
+      $("#mt", el).onsubmit = async (e) => {
+        e.preventDefault();
+        const b = $("button", e.target); b.disabled = true; b.textContent = "Sending…";
+        try { await api("/api/mail/test", { json: { to: e.target.to.value } }); toast("Test email sent. Check the inbox."); }
+        catch (err) { toast(err.message, true); }
+        b.disabled = false; b.textContent = "Test";
       };
       $("#lgo", el).onclick = () => $("#lgf", el).click();
       $("#lgf", el).onchange = async (e) => {
@@ -693,7 +747,7 @@ async function viewAlbum(aid, tab = "people") {
   app.innerHTML = `<div class="wrap">
     <div class="topbar">${owner ? `<a class="icon-btn" href="#/" aria-label="All albums">${I.back}</a>` : brand(`#/a/${aid}`)}
       <div class="row" style="gap:8px">
-        <a class="btn small" href="#/a/${aid}/find">${I.cam} Find by selfie</a>
+        ${themeBtn()}<a class="btn small" href="#/a/${aid}/find">${I.cam} <span class="hide-xs">Find by selfie</span></a>
         ${owner ? `<button class="icon-btn" id="settings" aria-label="Album settings">${I.gear}</button>` : `<button class="btn small ghost" id="out">Sign out</button>`}
       </div></div>
     <div class="eyebrow">${a.expires ? "Private album · until " + new Date(a.expires * 1000).toLocaleDateString() : "Private album"}</div>
@@ -711,6 +765,7 @@ async function viewAlbum(aid, tab = "people") {
         <button class="chip" role="tab" data-tab="people">People</button>
         <button class="chip" role="tab" data-tab="unclear">Unclear faces</button>
         <button class="chip" role="tab" data-tab="photos">All photos</button>
+        ${owner ? `<button class="chip" role="tab" data-tab="contacts">Contacts</button>` : ""}
       </div>
       <div id="tabbody" style="margin-top:18px"></div>
     </section>
@@ -730,6 +785,7 @@ async function viewAlbum(aid, tab = "people") {
     if (tab === "people") return renderPeople(aid, a.can_edit);
     if (tab === "unclear") return renderUnclear(aid, a.can_edit);
     if (tab === "photos") return renderAllPhotos(aid);
+    if (tab === "contacts") return renderContacts(aid);
   }
 
   async function refresh(force = false) {
@@ -759,7 +815,8 @@ async function viewAlbum(aid, tab = "people") {
     if (dock.dataset.k !== dk) {
       dock.dataset.k = dk;
       dock.innerHTML = cur.people ? `<a class="btn primary" href="/api/albums/${aid}/download" download data-magnetic>${I.down} Download all folders</a>
-        ${owner ? `<a class="btn" href="/api/albums/${aid}/links.csv" download>${I.link} All links and passwords</a>` : ""}` : "";
+        ${owner ? `<button class="btn" id="sendall">${I.send} Send everyone their link</button>` : ""}` : "";
+      if ($("#sendall")) $("#sendall").onclick = () => sendSheet(aid);
     }
     const u = $("#upl");
     if (!u) return;
@@ -984,6 +1041,141 @@ async function renderAllPhotos(aid) {
   $$("[data-i]", body).forEach((b) => b.onclick = () => openLightbox(photos, +b.dataset.i, { aid }));
 }
 
+// ---------------------------------------------------------- contacts
+async function renderContacts(aid) {
+  const body = $("#tabbody");
+  const d = await api(`/api/albums/${aid}/contacts`);
+  if (!d.people.length) { body.innerHTML = `<div class="empty"><div class="empty-ic">${I.user}</div><h3>No one yet</h3><p>Contacts appear here once faces are sorted.</p></div>`; return; }
+  const withAny = d.people.filter((p) => p.email || p.phone).length;
+  body.innerHTML = `<div class="row" style="justify-content:space-between;margin-bottom:12px">
+      <p class="faint" style="margin:0">Type each person's name and how to reach them. Changes save by themselves.${d.phone_cc ? ` Numbers without + get +${esc(d.phone_cc)}.` : ""}</p>
+      <button class="btn primary small" id="csend" data-magnetic>${I.send} Send links (${withAny})</button></div>
+    <div class="contacts">${d.people.map((p) => `<div class="c-row" data-id="${p.id}">
+      <img src="${faceSrc(p.cover)}" alt="" loading="lazy">
+      <div class="c-fields">
+        <input class="input" data-k="name" value="${p.named ? esc(p.name) : ""}" placeholder="${esc(p.name)}: type a name" aria-label="Name" maxlength="60">
+        <div class="c-two">
+          <input class="input" data-k="phone" type="tel" inputmode="tel" value="${esc(p.phone)}" placeholder="Phone" aria-label="Phone number">
+          <input class="input" data-k="email" type="email" inputmode="email" value="${esc(p.email)}" placeholder="Email" aria-label="Email address">
+        </div>
+      </div>
+      <span class="c-meta">${plural(p.photos, "photo")}${p.sent_at ? `<span class="sent">${I.check} Sent</span>` : ""}</span>
+    </div>`).join("")}</div>`;
+  $("#csend").onclick = () => sendSheet(aid);
+  $$(".c-row input", body).forEach((el) => {
+    let last = el.value;
+    el.addEventListener("change", async () => {
+      const id = el.closest(".c-row").dataset.id, k = el.dataset.k;
+      try {
+        const r = await api(`/api/persons/${id}`, { method: "PATCH", json: { [k]: el.value } });
+        if (k !== "name") el.value = r[k] || "";
+        last = el.value;
+        el.classList.add("saved"); setTimeout(() => el.classList.remove("saved"), 900);
+      } catch (err) { toast(err.message, true); el.value = last; }
+    });
+  });
+}
+
+async function sendSheet(aid) {
+  const d = await api(`/api/albums/${aid}/contacts`);
+  const email = d.people.filter((p) => p.email), phone = d.people.filter((p) => p.phone);
+  const none = d.people.filter((p) => !p.email && !p.phone);
+  const ex = d.people.find((p) => p.named) || d.people[0];
+  const close = sheet(`<h3>Send everyone their link</h3>
+    <p class="faint">Each person gets your message, then their own link, then their own password.</p>
+    <form class="stack" id="mf" style="margin-top:12px">
+      <label class="field"><span>Your message</span><textarea class="input area" name="message" maxlength="500" placeholder="e.g. Find your Christmas pictures through this link">${esc(d.message)}</textarea>
+        <small class="faint">Tip: write {name} to put the person's name in the message.</small></label>
+      <label class="field"><span>Email subject</span><input class="input" name="subject" maxlength="120" value="${esc(d.subject)}"></label>
+      <button class="btn small" type="submit">Save message</button>
+    </form>
+    ${ex ? `<div class="card soft preview"><div class="eyebrow">What ${esc(ex.name)} receives</div><pre id="pv">${esc(ex.message)}</pre></div>` : ""}
+    <div class="send-counts">
+      <span>${I.mail} <b>${email.length}</b> with email</span><span>${I.phone} <b>${phone.length}</b> with phone</span>
+      ${none.length ? `<span class="warn-t">${none.length} with neither</span>` : ""}
+    </div>
+    <div class="stack" style="gap:10px;margin-top:12px">
+      ${d.mail_ready
+        ? `<label class="switch small"><span>Only people not sent yet</span><input type="checkbox" id="onlynew" checked></label>
+           <button class="btn primary block" id="goemail" ${email.length ? "" : "disabled"}>${I.mail} Email everyone (${email.length})</button>
+           <div id="eprog"></div>`
+        : `<div class="card warn">Email sending isn't set up yet. <button class="btn small" id="setmail" style="margin-left:6px">Set up email</button></div>`}
+      <button class="btn block" id="gophone" ${phone.length ? "" : "disabled"}>${I.phone} Send by WhatsApp or SMS (${phone.length})</button>
+      <a class="btn block ghost" href="/api/albums/${aid}/links.csv" download>${I.down} Download the list (spreadsheet)</a>
+    </div>
+    ${none.length ? `<p class="faint" style="margin-top:12px">No contact yet: ${none.slice(0, 12).map((p) => esc(p.name)).join(", ")}${none.length > 12 ? "…" : ""}. Add them in the Contacts tab.</p>` : ""}`, {
+    onOpen(el, c) {
+      $("#mf", el).onsubmit = async (e) => {
+        e.preventDefault();
+        await api(`/api/albums/${aid}`, { method: "PATCH", json: { message: e.target.message.value, subject: e.target.subject.value } });
+        toast("Message saved"); c(); sendSheet(aid);
+      };
+      if ($("#setmail", el)) $("#setmail", el).onclick = () => { c(); siteSheet("email"); };
+      if ($("#goemail", el)) $("#goemail", el).onclick = async () => {
+        const onlyNew = $("#onlynew", el).checked;
+        const n = onlyNew ? email.filter((p) => !p.sent_at).length : email.length;
+        if (!n) return toast("Everyone with an email was already sent their link");
+        if (!(await confirmSheet(`Email ${plural(n, "person", "people")}?`, `Each one gets your message with their own link and password, from your email account.`, "Send now"))) return sendSheet(aid);
+        let st;
+        try { st = await api(`/api/albums/${aid}/send-email`, { json: { only_unsent: onlyNew } }); }
+        catch (err) { toast(err.message, true); return; }
+        progressSheet(aid, st);
+      };
+      $("#gophone", el).onclick = () => { c(); phoneQueue(aid, phone); };
+    },
+  });
+  return close;
+}
+
+function progressSheet(aid, st) {
+  const close = sheet(`<h3>Sending emails</h3><div class="bar" style="margin-top:14px"><i id="pbar"></i></div>
+    <p class="muted" id="ptxt" style="margin:10px 0 0"></p><div class="row" style="justify-content:flex-end;margin-top:14px"><button class="btn" data-close>Close</button></div>`, {
+    onOpen(el, c) { $("[data-close]", el).onclick = c; },
+  });
+  const paint = (s) => {
+    const b = $("#pbar"), t = $("#ptxt");
+    if (!b) return false;
+    b.style.width = `${Math.round(((s.sent + s.failed) / Math.max(1, s.total)) * 100)}%`;
+    t.textContent = s.running ? `${s.sent} of ${s.total} sent…` : `Done: ${s.sent} sent${s.failed ? `, ${s.failed} not sent (${s.error})` : ""}.`;
+    return s.running;
+  };
+  paint(st);
+  const t = setInterval(async () => {
+    try { if (!paint(await api(`/api/albums/${aid}/send-email`))) clearInterval(t); } catch { clearInterval(t); }
+  }, 1500);
+  return close;
+}
+
+// phones: WhatsApp / SMS opens with the message ready; you tap Send, then Next
+function phoneQueue(aid, list) {
+  let i = Math.max(0, list.findIndex((p) => !p.sent_at));
+  const show = () => {
+    const p = list[i];
+    const num = p.phone.replace(/\D/g, "");
+    const close = sheet(`<div class="row" style="justify-content:space-between"><h3>Send by phone</h3><span class="faint">${i + 1} of ${list.length}</span></div>
+      <div class="bar" style="margin:12px 0"><i style="width:${Math.round((i / list.length) * 100)}%"></i></div>
+      <div class="row" style="gap:14px"><img src="${faceSrc(p.cover)}" alt="" class="q-face"><div><b>${esc(p.name)}</b><div class="faint">${esc(p.phone)}${p.sent_at ? " · sent before" : ""}</div></div></div>
+      <pre class="q-msg">${esc(p.message)}</pre>
+      <div class="stack" style="gap:8px">
+        <a class="btn primary block" id="qwa" target="_blank" rel="noopener" href="https://wa.me/${num}?text=${encodeURIComponent(p.message)}">${I.wa} Open WhatsApp</a>
+        <a class="btn block" id="qsms" href="sms:${esc(p.phone)}?&body=${encodeURIComponent(p.message)}">${I.phone} Send as SMS instead</a>
+        <div class="row" style="justify-content:space-between;margin-top:4px">
+          <button class="btn ghost" id="qprev" ${i ? "" : "disabled"}>${I.back} Back</button>
+          <button class="btn" id="qnext">${i + 1 < list.length ? `Next ${I.next}` : "Finish"}</button></div>
+      </div>`, {
+      onOpen(el, c) {
+        const mark = () => { api(`/api/persons/${p.id}/sent`, { method: "POST" }).catch(() => {}); p.sent_at = Date.now() / 1000; };
+        $("#qwa", el).addEventListener("click", mark);
+        $("#qsms", el).addEventListener("click", mark);
+        $("#qprev", el).onclick = () => { c(); i--; show(); };
+        $("#qnext", el).onclick = () => { c(); if (i + 1 < list.length) { i++; show(); } else { toast("All done"); render(); } };
+      },
+    });
+    return close;
+  };
+  show();
+}
+
 // ----------------------------------------------------------------- settings
 function settingsSheet(a) {
   const link = siteUrl() + "/";
@@ -1050,12 +1242,17 @@ async function viewPerson(pid) {
   app.innerHTML = `<div class="wrap">
     <div class="hero">
       <a class="icon-btn back" href="#/a/${p.album_id}" aria-label="Back to people">${I.back}</a>
+      <span class="hero-tr">${themeBtn()}</span>
       <div class="who">
         <div class="ring ring-in"><img src="${faceSrc(p.cover)}" alt=""></div>
         <div class="grow" style="min-width:200px">
           ${canEdit ? `${p.named ? "" : `<div class="eyebrow">${esc(p.name)}</div>`}<label class="sr" for="nm">Name</label><input class="name-edit" id="nm" value="${p.named ? esc(p.name) : ""}" placeholder="Type a name" maxlength="60" enterkeyhint="done">`
                     : `<h1>${esc(p.name)}</h1>`}
           <div class="muted" style="margin-top:6px">Appears in ${plural(p.photos.length, "photo")}</div>
+          ${"phone" in p ? `<div class="contact-row">
+            <label class="mini-field">${I.phone}<input class="input" id="ph" type="tel" inputmode="tel" value="${esc(p.phone || "")}" placeholder="Phone, e.g. +237 6…" aria-label="Phone number"></label>
+            <label class="mini-field">${I.mail}<input class="input" id="em" type="email" inputmode="email" value="${esc(p.email || "")}" placeholder="Email" aria-label="Email address"></label>
+          </div>` : ""}
         </div>
       </div>
       <div class="row" style="margin-top:18px">
@@ -1088,6 +1285,19 @@ async function viewPerson(pid) {
     });
   }
   if (shareUrl) $("#share").onclick = () => shareSheet(p, shareUrl);
+  ["ph", "em"].forEach((id) => {
+    const el = $("#" + id);
+    if (!el) return;
+    let last = el.value;
+    el.addEventListener("change", async () => {
+      const key = id === "ph" ? "phone" : "email";
+      try {
+        const r = await api(`/api/persons/${p.id}`, { method: "PATCH", json: { [key]: el.value } });
+        el.value = r[key] || ""; last = el.value; p[key] = r[key];
+        toast(el.value ? "Saved" : "Removed");
+      } catch (err) { toast(err.message, true); el.value = last; }
+    });
+  });
 }
 
 function shareSheet(p, url) {
@@ -1317,7 +1527,7 @@ async function viewShare(token) {
   app.innerHTML = `<div class="share-page">
     <div class="share-hero">${bg ? `<div class="sh-bg" style="background-image:url('${bg}')"></div>` : ""}
       <div class="wrap sh-in">
-        <div class="topbar">${brand("/")}<span class="pill">${I.lock} Private</span></div>
+        <div class="topbar">${brand("/")}<span class="row" style="gap:8px;flex-wrap:nowrap"><span class="pill">${I.lock} Private</span>${themeBtn()}</span></div>
         <div class="sh-who">
           <div class="ring ring-in sh-ring"><img src="${faceSrc(d.cover)}" alt=""></div>
           <div class="eyebrow">${esc(d.album_name)}</div>
@@ -1371,7 +1581,7 @@ async function viewShare(token) {
 
 function sharePinGate(token, albumName) {
   app.innerHTML = `<div class="wrap narrow">
-    <div class="topbar">${brand("/")}</div>
+    <div class="topbar">${brand("/")}${themeBtn()}</div>
     <div class="login-card pin-card reveal" style="margin-top:6vh">
       <div class="lock-wrap" id="lk">${I.lockAnim}</div>
       <div class="eyebrow">${esc(albumName || "Private photos")}</div>
@@ -1426,6 +1636,7 @@ async function render() {
     } else toast(e.message, true);
   }
 }
+setTheme(THEME);
 window.addEventListener("hashchange", render);
 render();
 })();
