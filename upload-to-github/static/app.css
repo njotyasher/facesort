@@ -753,3 +753,11 @@ textarea.input.area { min-height: 96px; padding: 12px 16px; resize: vertical; fo
 .up-why p { margin: 4px 0 0; font-size: 14px; }
 .up-why .btn { margin-top: 12px; }
 .up-names { max-height: 150px; overflow: auto; margin-top: 8px; font-size: 13px; line-height: 1.7; color: var(--text-2); overflow-wrap: anywhere; }
+
+/* find a person by name or guest number */
+.find { position: relative; margin-top: 16px; max-width: 460px; }
+.find > svg { position: absolute; left: 16px; top: 50%; width: 19px; height: 19px; transform: translateY(-50%); color: var(--text-3); pointer-events: none; }
+.find .input { padding: 0 52px 0 46px; border-radius: 999px; -webkit-appearance: none; appearance: none; }
+.find .input::-webkit-search-cancel-button { display: none; }
+.find .icon-btn { position: absolute; right: 5px; top: 50%; width: 40px; height: 40px; transform: translateY(-50%); border: 0; background: transparent; }
+#findn { margin: 10px 0 0 4px; }

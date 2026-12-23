@@ -30,6 +30,7 @@ const I = {
   move: '<svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>',
   star: '<svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1-4.4-4.3 6.1-.9z"/></svg>',
   eye: '<svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>',
+  search: '<svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>',
   plus: '<svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>',
   wa: '<svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M4 20l1.3-3.9A8 8 0 1 1 8 19z"/><path d="M9 9.5c0 3 2.5 5.5 5.5 5.5l1.2-1.4-1.9-.9-.8.8a4 4 0 0 1-2.4-2.4l.8-.8-.9-1.9z"/></svg>',
   up: '<svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16V5M7 10l5-5 5 5M5 20h14"/></svg>',
@@ -88,7 +89,7 @@ function imgLoaded(root = app) {
   });
 }
 
-const state = { me: null, timers: [], cleanups: [], shareToken: null, peopleCache: {}, publicUrl: "", site: null };
+const state = { me: null, timers: [], cleanups: [], shareToken: null, peopleCache: {}, find: {}, publicUrl: "", site: null };
 // links you send must use the internet address (go_online), not 127.0.0.1
 const siteUrl = () => state.publicUrl || location.origin;
 function clearTimers() {
@@ -767,6 +768,10 @@ async function viewAlbum(aid, tab = "people") {
         <button class="chip" role="tab" data-tab="photos">All photos</button>
         ${owner ? `<button class="chip" role="tab" data-tab="contacts">Contacts</button>` : ""}
       </div>
+      <div class="find" id="find" role="search" hidden>${I.search}
+        <input class="input" id="findq" type="search" placeholder="Find by name or guest number" aria-label="Find a person by name or guest number" autocomplete="off" spellcheck="false" maxlength="60">
+        <button class="icon-btn" id="findx" type="button" aria-label="Clear search" hidden>${I.close}</button></div>
+      <p class="faint" id="findn" role="status" hidden></p>
       <div id="tabbody" style="margin-top:18px"></div>
     </section>
   </div>`;
@@ -778,10 +783,21 @@ async function viewAlbum(aid, tab = "people") {
     b.onclick = () => { tab = b.dataset.tab; $$("[data-tab]").forEach((x) => x.setAttribute("aria-pressed", x === b)); loadTab(); };
   });
 
+  const fq = $("#findq");
+  fq.value = state.find[aid] || "";             // kept when you open someone and come back
+  fq.oninput = () => { state.find[aid] = fq.value; applyFind(aid); };
+  fq.onkeydown = (e) => {
+    if (e.key === "Escape") { e.preventDefault(); $("#findx").onclick(); }
+    if (e.key === "Enter") { const hit = $$("#tabbody .person:not([hidden])"); if (hit.length === 1 && fq.value.trim()) location.hash = hit[0].getAttribute("href"); }
+  };
+  $("#findx").onclick = () => { fq.value = state.find[aid] = ""; applyFind(aid); fq.focus(); };
+
   let lastSig = "", lastPeople = -1, lastLoad = 0;
   async function loadTab() {
     const body = $("#tabbody");
     if (!body) return;
+    $("#find").hidden = tab !== "people" && tab !== "contacts";
+    if ($("#find").hidden) $("#findn").hidden = true;
     if (tab === "people") return renderPeople(aid, a.can_edit);
     if (tab === "unclear") return renderUnclear(aid, a.can_edit);
     if (tab === "photos") return renderAllPhotos(aid);
@@ -1155,6 +1171,30 @@ function uploadReport(aid, after, { unreadable = [], lost = [], refused = [], ot
     } });
 }
 
+// Find people by name (any part, accents don't matter) or by guest number ("12", "#12", "guest 12").
+const plain = (t) => String(t || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/\s+/g, " ").trim();
+function matcher(query, people) {
+  const q = plain(query);
+  if (!q) return () => true;
+  const n = q.match(/^(?:guest|g)?\s*#?\s*(\d+)$/), words = q.split(" ");
+  const byName = (p) => { const name = plain(p.name); return words.every((w) => name.includes(w)); };
+  if (!n) return byName;
+  const num = String(+n[1]), exact = people.some((p) => String(p.num) === num);
+  // the exact guest if there is one; otherwise numbers that start like it. Names with digits count too.
+  return (p) => (exact ? String(p.num) === num : String(p.num).startsWith(num)) || (p.named && byName(p));
+}
+function applyFind(aid) {
+  const q = state.find[aid] || "", people = state.peopleCache[aid] || [], bar = $("#find"), note = $("#findn");
+  if (!bar || !note) return;
+  const on = !!q.trim(), hit = matcher(q, people), ids = new Set(people.filter(hit).map((p) => p.id));
+  $("#findx").hidden = !on;
+  $$("#tabbody [data-pid]").forEach((el) => { el.hidden = !ids.has(+el.dataset.pid); });
+  $$("#tabbody [data-group]").forEach((g) => { g.hidden = on && !$$("[data-pid]", g).some((el) => !el.hidden); });
+  $$("#tabbody .gnum").forEach((el) => { el.hidden = !on || !/\d/.test(q); });
+  note.hidden = !on;
+  note.textContent = !on ? "" : ids.size ? `${plural(ids.size, "person", "people")} found` : `Nobody matches “${q.trim()}”. Check the spelling, or try their guest number.`;
+}
+
 async function renderPeople(aid, canEdit) {
   const body = $("#tabbody");
   const d = await api(`/api/albums/${aid}/people`);
@@ -1186,12 +1226,13 @@ async function renderPeople(aid, canEdit) {
   }
   const multi = d.people.filter((p) => p.photos > 1);
   const once = d.people.filter((p) => p.photos === 1);
-  const card = (p, i) => `<a class="person" href="#/p/${p.id}" style="animation-delay:${Math.min(i, 24) * 25}ms">
+  const card = (p, i) => `<a class="person" data-pid="${p.id}" href="#/p/${p.id}" style="animation-delay:${Math.min(i, 24) * 25}ms">
       <div class="ring ${p.named ? "" : "plain"}"><img src="${faceSrc(p.cover)}" alt="" loading="lazy"></div>
-      <div class="nm">${esc(p.name)}</div><div class="ct">${plural(p.photos, "photo")}</div></a>`;
-  body.innerHTML = `<div class="people">${multi.map(card).join("")}</div>
-    ${once.length ? `<section><div class="eyebrow" style="margin-bottom:14px">Seen in one photo · ${once.length}</div><div class="people">${once.map(card).join("")}</div></section>` : ""}
+      <div class="nm">${esc(p.name)}</div><div class="ct">${p.named ? `<span class="gnum" hidden>Guest ${p.num} · </span>` : ""}${plural(p.photos, "photo")}</div></a>`;
+  body.innerHTML = `<div class="people" data-group>${multi.map(card).join("")}</div>
+    ${once.length ? `<section data-group><div class="eyebrow" style="margin-bottom:14px">Seen in one photo · ${once.length}</div><div class="people">${once.map(card).join("")}</div></section>` : ""}
     ${d.unclear ? `<p class="faint" style="margin-top:26px">${plural(d.unclear, "face")} too small or blurry to group — see “Unclear faces”.</p>` : ""}`;
+  applyFind(aid);
 }
 
 async function renderUnclear(aid, canEdit) {
@@ -1221,12 +1262,13 @@ async function renderAllPhotos(aid) {
 async function renderContacts(aid) {
   const body = $("#tabbody");
   const d = await api(`/api/albums/${aid}/contacts`);
+  state.peopleCache[aid] = d.people;
   if (!d.people.length) { body.innerHTML = `<div class="empty"><div class="empty-ic">${I.user}</div><h3>No one yet</h3><p>Contacts appear here once faces are sorted.</p></div>`; return; }
   const withAny = d.people.filter((p) => p.email || p.phone).length;
   body.innerHTML = `<div class="row" style="justify-content:space-between;margin-bottom:12px">
       <p class="faint" style="margin:0">Type each person's name and how to reach them. Changes save by themselves.${d.phone_cc ? ` Numbers without + get +${esc(d.phone_cc)}.` : ""}</p>
       <button class="btn primary small" id="csend" data-magnetic>${I.send} Send links (${withAny})</button></div>
-    <div class="contacts">${d.people.map((p) => `<div class="c-row" data-id="${p.id}">
+    <div class="contacts">${d.people.map((p) => `<div class="c-row" data-id="${p.id}" data-pid="${p.id}">
       <img src="${faceSrc(p.cover)}" alt="" loading="lazy">
       <div class="c-fields">
         <input class="input" data-k="name" value="${p.named ? esc(p.name) : ""}" placeholder="${esc(p.name)}: type a name" aria-label="Name" maxlength="60">
@@ -1235,8 +1277,9 @@ async function renderContacts(aid) {
           <input class="input" data-k="email" type="email" inputmode="email" value="${esc(p.email)}" placeholder="Email" aria-label="Email address">
         </div>
       </div>
-      <span class="c-meta">${plural(p.photos, "photo")}${p.sent_at ? `<span class="sent">${I.check} Sent</span>` : ""}</span>
+      <span class="c-meta">${p.named ? `<span class="gnum" hidden>Guest ${p.num}</span>` : ""}${plural(p.photos, "photo")}${p.sent_at ? `<span class="sent">${I.check} Sent</span>` : ""}</span>
     </div>`).join("")}</div>`;
+  applyFind(aid);
   $("#csend").onclick = () => sendSheet(aid);
   $$(".c-row input", body).forEach((el) => {
     let last = el.value;
@@ -1245,6 +1288,10 @@ async function renderContacts(aid) {
       try {
         const r = await api(`/api/persons/${id}`, { method: "PATCH", json: { [k]: el.value } });
         if (k !== "name") el.value = r[k] || "";
+        else {                                   // so the new name can be searched right away
+          const p = d.people.find((x) => x.id === +id);
+          p.named = !!el.value.trim(); p.name = el.value.trim() || `Guest ${p.num}`;
+        }
         last = el.value;
         el.classList.add("saved"); setTimeout(() => el.classList.remove("saved"), 900);
       } catch (err) { toast(err.message, true); el.value = last; }
@@ -1549,8 +1596,8 @@ async function pickPerson(aid, face, exclude, after) {
   const list = d.people.filter((p) => !exclude || p.id !== exclude.id);
   sheet(`<div class="row" style="gap:14px"><img src="${faceSrc(face.id)}" alt="" style="width:56px;height:56px;border-radius:50%;object-fit:cover"><h3>Who is this?</h3></div>
     <form id="nw" class="row" style="margin-top:14px;flex-wrap:nowrap"><input class="input" name="n" placeholder="New person's name" maxlength="60"><button class="btn primary">Add</button></form>
-    <input class="input" id="flt" placeholder="Search people" style="margin-top:10px;min-height:46px;font-size:15px">
-    <div class="pick-list" id="pl">${list.map((p) => `<button data-p="${p.id}" data-n="${esc(p.name.toLowerCase())}"><img src="${faceSrc(p.cover)}" alt="" loading="lazy"><span class="grow">${esc(p.name)}</span><span class="faint">${p.photos}</span></button>`).join("")}</div>`, {
+    <input class="input" id="flt" placeholder="Search by name or guest number" aria-label="Search people" style="margin-top:10px;min-height:46px;font-size:15px">
+    <div class="pick-list" id="pl">${list.map((p) => `<button data-p="${p.id}"><img src="${faceSrc(p.cover)}" alt="" loading="lazy"><span class="grow">${esc(p.name)}</span><span class="faint">${p.photos}</span></button>`).join("")}</div>`, {
     onOpen(el, close) {
       const assign = async (json) => {
         close();
@@ -1559,7 +1606,7 @@ async function pickPerson(aid, face, exclude, after) {
       };
       $$("[data-p]", el).forEach((b) => b.onclick = () => assign({ person: +b.dataset.p }));
       $("#nw", el).onsubmit = (e) => { e.preventDefault(); assign({ name: new FormData(e.target).get("n") }); };
-      $("#flt", el).oninput = (e) => { const v = e.target.value.toLowerCase(); $$("[data-p]", el).forEach((b) => (b.style.display = b.dataset.n.includes(v) ? "" : "none")); };
+      $("#flt", el).oninput = (e) => { const hit = matcher(e.target.value, list), ids = new Set(list.filter(hit).map((p) => p.id)); $$("[data-p]", el).forEach((b) => (b.style.display = ids.has(+b.dataset.p) ? "" : "none")); };
     },
   });
 }

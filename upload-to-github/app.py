@@ -504,7 +504,7 @@ def people(aid: int, s: Session = Depends(session)):
         st = stats.get(r["id"])
         if not st:
             continue
-        persons.append({"id": r["id"], "name": labels[r["id"]], "named": bool(r["name"]),
+        persons.append({"id": r["id"], "name": labels[r["id"]], "named": bool(r["name"]), "num": r["num"] or r["id"],
                         "photos": st["photos"], "faces": st["faces"], "cover": _cover(r["id"], r["cover_face_id"])})
     persons.sort(key=lambda p: (not p["named"], -p["photos"], p["id"]))
     unclear = db.q1("SELECT COUNT(*) n FROM faces WHERE album_id=? AND person_id IS NULL AND ignored=0", aid)["n"]
@@ -1033,7 +1033,7 @@ def contacts(aid: int, request: Request, s: Session = Depends(session)):
     out = []
     for pid in sorted(stats, key=lambda k: (not db.q1("SELECT name FROM persons WHERE id=?", k)["name"], labels[k].lower())):
         p = db.q1("SELECT * FROM persons WHERE id=?", pid)
-        out.append({"id": pid, "name": labels[pid], "named": bool(p["name"]), "photos": stats[pid]["photos"],
+        out.append({"id": pid, "name": labels[pid], "named": bool(p["name"]), "num": p["num"] or pid, "photos": stats[pid]["photos"],
                     "cover": _cover(pid, p["cover_face_id"]), "phone": p["phone"] or "", "email": p["email"] or "",
                     "sent_at": p["sent_at"], "message": compose_message(a, p, labels[pid], base)})
     return {"people": out, "message": a["message"] or DEFAULT_MESSAGE, "subject": a["subject"] or DEFAULT_SUBJECT,
