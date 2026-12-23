@@ -868,7 +868,7 @@ function wireDrop(aid, after) {
   const drop = $("#drop"), input = $("#files");
   if (!drop) return;
   drop.onclick = () => input.click();
-  input.onchange = () => uploadFiles(aid, [...input.files], after);
+  input.onchange = () => { state.picked = input; uploadFiles(aid, [...input.files], after); };   // kept, so the browser keeps its permission to read them
   ["dragenter", "dragover"].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add("over"); }));
   ["dragleave", "drop"].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove("over"); }));
   drop.addEventListener("drop", async (e) => uploadFiles(aid, await droppedFiles(e.dataTransfer), after));
@@ -917,17 +917,35 @@ function postWithProgress(url, form, onProgress) {
   });
 }
 
-// Read a photo from the computer before sending it. A photo that can't be opened (moved, on a
-// card that was taken out, or still only in the cloud) is reported by name and holds nobody else up.
-async function readPhoto(f) {
-  for (let i = 0; i < 2; i++) {
+// Read a photo from the computer before sending it. Some browsers (Safari above all) refuse a photo
+// for a moment when hundreds were chosen, so photos are read one at a time and in several ways.
+let reading = Promise.resolve();
+function readPhoto(f, patient = false) {
+  const job = reading.then(() => readNow(f, patient));
+  reading = job.catch(() => {});
+  return job;
+}
+async function readNow(f, patient) {
+  if (!f.size) return { why: "empty" };
+  const whole = () => f.arrayBuffer();
+  const classic = () => new Promise((ok, no) => {
+    const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = () => no(r.error); r.readAsArrayBuffer(f);
+  });
+  const pieces = async () => {
+    const parts = [];
+    for (let i = 0; i < f.size; i += 1048576) parts.push(await f.slice(i, i + 1048576).arrayBuffer());
+    return new Blob(parts).arrayBuffer();
+  };
+  let why = "";
+  for (const [i, way] of (patient ? [whole, classic, pieces, whole] : [whole, classic]).entries()) {
+    if (i) await sleep(patient ? 600 * i : 250);
     try {
-      const buf = await f.arrayBuffer();
-      if (buf.byteLength && buf.byteLength === f.size) return new Blob([buf], { type: f.type });
-    } catch {}
-    await sleep(700);
+      const buf = await way();
+      if (buf.byteLength === f.size) return { blob: new Blob([buf], { type: f.type }) };
+      why = "the file changed";
+    } catch (e) { why = (e && e.name) || "read error"; }
   }
-  return null;
+  return { why };
 }
 
 // Wait until the server can be reached again (true), or give up after ten minutes (false).
@@ -997,14 +1015,16 @@ async function uploadFiles(aid, files, after) {
   }
   if (cur.length) batches.push(cur);
   let added = 0, dupes = 0, next = 0, stop = "", seq = 0, waiting = null;
-  const unreadable = [], lost = [], refused = [];
+  let unreadable = [];                       // [{f, why}]
+  const lost = [], refused = [];
   const inFlight = new Map();
   const paint = () => {
     const done = uploadState.bytesDone + [...inFlight.values()].reduce((a, b) => a + b, 0);
     const pct = Math.min(100, Math.round((done / uploadState.bytesTotal) * 100));
     uploadState.pct = pct;
     const secs = (performance.now() - uploadState.t0) / 1000;
-    if (waiting) uploadState.eta = "Connection lost. It continues by itself when the internet is back";
+    if (uploadState.note) uploadState.eta = uploadState.note;
+    else if (waiting) uploadState.eta = "Connection lost. It continues by itself when the internet is back";
     else if (secs > 4 && done > 0) uploadState.eta = `${fmtDur((uploadState.bytesTotal - done) / (done / secs))} left`;
     const ue = $("#upeta"); if (ue) ue.innerHTML = uploadState.eta ? `${I.clock} ${uploadState.eta}` : "";
     const p = $(".big-num"), bar = $(".bar > i"), sent = $("#sentline");
@@ -1052,14 +1072,38 @@ async function uploadFiles(aid, files, after) {
       const b = batches[next++], ready = [];
       if (stop) { b.forEach((f) => lost.push({ f, why: stop })); continue; }
       for (const f of b) {
-        const blob = await readPhoto(f);
-        if (blob) ready.push({ f, blob });
-        else { unreadable.push(f); settle([f], false); }
+        const r = await readPhoto(f);
+        if (r.blob) ready.push({ f, blob: r.blob });
+        else { unreadable.push({ f, why: r.why }); settle([f], false); }
       }
       if (ready.length) await send(ready);
     }
   }
   await Promise.all([lane(), lane(), lane()]);
+  // 3) photos the browser refused to read: once the rush is over, try each again, slowly
+  let again = unreadable.filter((x) => x.why !== "empty");
+  unreadable = unreadable.filter((x) => x.why === "empty");
+  for (let round = 0, before = Infinity; round < 4 && again.length && again.length < before && !stop; round++) {
+    before = again.length;
+    const still = [];
+    let misses = 0;
+    await sleep(2500);
+    for (const [i, x] of again.entries()) {
+      if (stop || misses >= 15) { still.push(x); continue; }      // it isn't getting better: say so
+      uploadState.note = `Trying ${plural(again.length, "photo")} again: ${i + 1} of ${again.length}`;
+      paint();
+      const r = await readPhoto(x.f, true);
+      if (r.blob) { misses = 0; uploadState.bytesDone -= x.f.size; await send([{ f: x.f, blob: r.blob }]); continue; }
+      // last way: let the browser send the file straight from the disk
+      try {
+        const fd = new FormData(); fd.append("files", x.f, x.f.name);
+        const d = await postWithProgress(`/api/albums/${aid}/photos`, fd, () => {});
+        added += d.added; dupes += d.duplicates; refused.push(...d.rejected); uploadState.sent++; misses = 0; paint();
+      } catch { misses++; still.push({ f: x.f, why: r.why }); }
+    }
+    again = still;
+  }
+  unreadable.push(...again);
   removeEventListener("beforeunload", guard);
   document.removeEventListener("visibilitychange", awake);
   if (lock) lock.release().catch(() => {});
@@ -1079,8 +1123,11 @@ function uploadReport(aid, after, { unreadable = [], lost = [], refused = [], ot
   const names = (list) => `<div class="up-names">${list.map((n) => `<div>${esc(n)}</div>`).join("")}</div>`;
   const n = unreadable.length + lost.length + refused.length;
   const why = [...new Set(lost.map((x) => x.why))].join("; ");
+  const empty = unreadable.filter((x) => x.why === "empty"), blocked = unreadable.filter((x) => x.why !== "empty");
+  const mac = /Mac|iPhone|iPad/.test(navigator.userAgent), safari = /^((?!chrome|chromium|android|crios|fxios|edg).)*safari/i.test(navigator.userAgent);
   const text = [
-    ...unreadable.map((f) => `${f.name} - could not be opened on this computer`),
+    ...empty.map((x) => `${x.f.name} - the file is empty (0 KB)`),
+    ...blocked.map((x) => `${x.f.name} - the browser could not open it (${x.why})`),
     ...lost.map((x) => `${x.f.name} - not sent: ${x.why}`),
     ...refused.map((r) => `${r.file} - ${r.reason}`),
     ...other.map((f) => `${f.name} - not a photo type the site can read`)].join("\r\n");
@@ -1088,8 +1135,11 @@ function uploadReport(aid, after, { unreadable = [], lost = [], refused = [], ot
     <p class="muted">Everything else is safely in the album.</p>
     ${lost.length ? `<div class="up-why"><b>${plural(lost.length, "photo")} not sent</b><p class="muted">Reason: ${esc(why)}.</p>${names(lost.map((x) => x.f.name))}
       <button class="btn small" data-again>${I.refresh} Try these again</button></div>` : ""}
-    ${unreadable.length ? `<div class="up-why"><b>${plural(unreadable.length, "photo")} couldn't be opened on this computer</b>
-      <p class="muted">The photo was moved or renamed, is on a card or phone that was unplugged, or is only in OneDrive. Copy these photos to a normal folder, such as one on your Desktop, then choose them again.</p>${names(unreadable.map((f) => f.name))}</div>` : ""}
+    ${blocked.length ? `<div class="up-why"><b>The browser couldn't open ${plural(blocked.length, "photo")}</b>
+      <p class="muted">${safari ? "Safari sometimes blocks photos when many are chosen at once. Open this page in <b>Google Chrome</b> and choose the same photos again. The ones already here are skipped." : "Choose the same photos again. The ones already here are skipped."}</p>
+      <p class="muted">Still blocked? The photos may be ${mac ? "only in iCloud" : "only in OneDrive"} or on a card or drive that was unplugged. Copy them to a new folder on the Desktop first.</p>${names(blocked.map((x) => x.f.name))}</div>` : ""}
+    ${empty.length ? `<div class="up-why"><b>${plural(empty.length, "photo")} ${empty.length === 1 ? "is an empty file" : "are empty files"} (0 KB)</b>
+      <p class="muted">There is no picture inside, usually because saving or exporting was interrupted. Export ${empty.length === 1 ? "it" : "them"} again from your photo program.</p>${names(empty.map((x) => x.f.name))}</div>` : ""}
     ${refused.length ? `<div class="up-why"><b>${plural(refused.length, "photo")} the site couldn't accept</b>${names(refused.map((r) => `${r.file}: ${r.reason}`))}</div>` : ""}
     ${other.length ? `<div class="up-why"><b>${plural(other.length, "file")} of another type</b><p class="muted">The site reads JPG, PNG, WEBP, HEIC, TIFF and BMP. Camera RAW files and videos need to be saved as JPG first.</p>${names(other.map((f) => f.name))}</div>` : ""}
     <div class="row" style="justify-content:flex-end;margin-top:14px"><button class="btn ghost" data-list>${I.down} Save this list</button><button class="btn primary" data-close>OK</button></div>`,
