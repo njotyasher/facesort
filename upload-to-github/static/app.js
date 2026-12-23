@@ -871,112 +871,238 @@ function wireDrop(aid, after) {
   input.onchange = () => uploadFiles(aid, [...input.files], after);
   ["dragenter", "dragover"].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add("over"); }));
   ["dragleave", "drop"].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove("over"); }));
-  drop.addEventListener("drop", (e) => uploadFiles(aid, [...e.dataTransfer.files], after));
+  drop.addEventListener("drop", async (e) => uploadFiles(aid, await droppedFiles(e.dataTransfer), after));
+}
+
+// Files that were dropped on the page, including everything inside dropped folders.
+async function droppedFiles(dt) {
+  const plain = [...dt.files];
+  const entries = [...(dt.items || [])].map((i) => i.webkitGetAsEntry && i.webkitGetAsEntry()).filter(Boolean);
+  if (!entries.some((en) => en.isDirectory)) return plain;
+  const out = [];
+  const walk = async (en) => {
+    if (en.isFile) { const f = await new Promise((r) => en.file(r, () => r(null))); if (f) out.push(f); return; }
+    const rd = en.createReader();
+    for (;;) {                                  // folders are listed about 100 files at a time
+      const part = await new Promise((r) => rd.readEntries(r, () => r([])));
+      if (!part.length) return;
+      for (const x of part) await walk(x);
+    }
+  };
+  for (const en of entries) await walk(en);
+  return out;
 }
 
 function postWithProgress(url, form, onProgress) {
   return new Promise((resolve, reject) => {
     const x = new XMLHttpRequest();
+    // a connection that silently dies would otherwise hang forever: give up after a quiet minute
+    let quiet;
+    const watch = (secs) => { clearTimeout(quiet); quiet = setTimeout(() => x.abort(), secs * 1000); };
+    const lost = () => { clearTimeout(quiet); reject(new Error("the connection dropped")); };
     x.open("POST", url);
-    x.upload.onprogress = (e) => onProgress(e.loaded);
+    x.upload.onprogress = (e) => { watch(60); onProgress(e.loaded); };
+    x.upload.onload = () => watch(240);          // everything sent: the server is saving it
     x.onload = () => {
+      clearTimeout(quiet);
       let d = null; try { d = JSON.parse(x.responseText); } catch {}
-      if (x.status < 300) return resolve(d);
-      const err = new Error((d && d.error) || `Upload failed (${x.status})`);
+      if (x.status < 300 && d) return resolve(d);
+      const err = new Error((d && d.error) || `the server answered with an error (${x.status})`);
       err.status = x.status;
       reject(err);
     };
-    x.onerror = () => reject(new Error("Connection lost during upload"));
+    x.onerror = x.onabort = lost;
+    watch(60);
     x.send(form);
   });
 }
 
+// Read a photo from the computer before sending it. A photo that can't be opened (moved, on a
+// card that was taken out, or still only in the cloud) is reported by name and holds nobody else up.
+async function readPhoto(f) {
+  for (let i = 0; i < 2; i++) {
+    try {
+      const buf = await f.arrayBuffer();
+      if (buf.byteLength && buf.byteLength === f.size) return new Blob([buf], { type: f.type });
+    } catch {}
+    await sleep(700);
+  }
+  return null;
+}
+
+// Wait until the server can be reached again (true), or give up after ten minutes (false).
+async function waitForServer() {
+  for (const end = Date.now() + 600000; Date.now() < end; await sleep(4000)) {
+    try {
+      const c = new AbortController(), t = setTimeout(() => c.abort(), 8000);
+      const r = await fetch("/api/health", { cache: "no-store", signal: c.signal });
+      clearTimeout(t);
+      if (r.ok) return true;
+    } catch {}
+  }
+  return false;
+}
+
+const PHOTO_NAME = /\.(heic|heif|jpe?g|png|webp|tiff?|bmp)$/i;
+
 async function uploadFiles(aid, files, after) {
-  files = files.filter((f) => /^image\//.test(f.type) || /\.(heic|heif|jpe?g|png|webp|tiff?|bmp)$/i.test(f.name));
+  const junk = /^(\.|thumbs\.db$|desktop\.ini$)/i;
+  const other = files.filter((f) => !PHOTO_NAME.test(f.name) && !junk.test(f.name));
+  files = files.filter((f) => PHOTO_NAME.test(f.name) && !junk.test(f.name));
   if (!files.length) return toast("Those files don't look like photos", true);
   if (uploadState) return toast("Please wait for the current upload to finish", true);
   uploadState = { total: files.length, sent: 0, bytesDone: 0, bytesTotal: 1, checking: true, skipped: 0 };
   after();
   // 1) skip photos that are already here (a dropped connection never means starting over)
-  let skip = new Set();
+  let skip = new Set(), room = Infinity;
   try {
     for (let i = 0; i < files.length; i += 5000) {
       const part = files.slice(i, i + 5000).map((f) => ({ name: f.name, size: f.size }));
       const r = await api(`/api/albums/${aid}/have`, { json: { files: part } });
       r.have.forEach((j) => skip.add(i + j));
+      if (r.room != null) room = r.room;
     }
   } catch { skip = new Set(); }
   const todo = files.filter((_, i) => !skip.has(i));
+  const need = todo.reduce((s, f) => s + f.size + 6e5, 0);     // each photo also gets small previews
+  if (need > room) {
+    uploadState = null; after();
+    return sheet(`<h3>Not enough room on the server</h3>
+      <p class="muted">These ${plural(todo.length, "photo")} need ${fmtBytes(need)}, but the server has ${fmtBytes(room)} left. Nothing was sent, and the photos already in your albums are safe.</p>
+      <p class="muted">Delete an old album you no longer need, or give the server a bigger disk, then try again.</p>
+      <div class="row" style="justify-content:flex-end"><button class="btn primary" data-close>OK</button></div>`,
+      { onOpen: (el, close) => { $("[data-close]", el).onclick = close; } });
+  }
   uploadState = { total: todo.length, sent: 0, bytesDone: 0, bytesTotal: Math.max(1, todo.reduce((s, f) => s + f.size, 0)),
                   skipped: skip.size, checking: false, t0: performance.now(), eta: "" };
-  if (!todo.length) { uploadState = null; toast(`All ${plural(files.length, "photo")} are already in this album`); return after(); }
+  if (!todo.length) {
+    uploadState = null; after();
+    toast(`All ${plural(files.length, "photo")} are already in this album`);
+    return other.length ? uploadReport(aid, after, { other }) : undefined;
+  }
   after();
   const guard = (e) => { e.preventDefault(); e.returnValue = ""; };
   addEventListener("beforeunload", guard);
-  // 2) send in small batches, two at a time; each batch retries on its own
+  // keep the computer awake: going to sleep would cut the upload
+  let lock = null;
+  const awake = async () => { try { if (!document.hidden) lock = await navigator.wakeLock.request("screen"); } catch {} };
+  awake();
+  document.addEventListener("visibilitychange", awake);
+  // 2) send in small groups, three at a time. A group that fails is sent again one photo at a time.
   const batches = [];
   let cur = [], size = 0;
   for (const f of todo) {
-    if (cur.length && (size + f.size > 24e6 || cur.length >= 12)) { batches.push(cur); cur = []; size = 0; }
+    if (cur.length && (size + f.size > 12e6 || cur.length >= 8)) { batches.push(cur); cur = []; size = 0; }
     cur.push(f); size += f.size;
   }
   if (cur.length) batches.push(cur);
-  let added = 0, dupes = 0, rejected = 0, failed = 0, next = 0, lastError = "";
+  let added = 0, dupes = 0, next = 0, stop = "", seq = 0, waiting = null;
+  const unreadable = [], lost = [], refused = [];
   const inFlight = new Map();
   const paint = () => {
     const done = uploadState.bytesDone + [...inFlight.values()].reduce((a, b) => a + b, 0);
     const pct = Math.min(100, Math.round((done / uploadState.bytesTotal) * 100));
     uploadState.pct = pct;
     const secs = (performance.now() - uploadState.t0) / 1000;
-    if (secs > 4 && done > 0) uploadState.eta = `${fmtDur((uploadState.bytesTotal - done) / (done / secs))} left`;
+    if (waiting) uploadState.eta = "Connection lost. It continues by itself when the internet is back";
+    else if (secs > 4 && done > 0) uploadState.eta = `${fmtDur((uploadState.bytesTotal - done) / (done / secs))} left`;
     const ue = $("#upeta"); if (ue) ue.innerHTML = uploadState.eta ? `${I.clock} ${uploadState.eta}` : "";
     const p = $(".big-num"), bar = $(".bar > i"), sent = $("#sentline");
     if (p) p.textContent = pct + "%";
     if (bar) bar.style.width = pct + "%";
     if (sent) sent.textContent = `${uploadState.sent.toLocaleString()} of ${uploadState.total.toLocaleString()} photos sent`;
   };
+  const settle = (list, arrived) => {
+    uploadState.bytesDone += list.reduce((s, f) => s + f.size, 0);
+    if (arrived) uploadState.sent += list.length;
+    paint();
+  };
+  // everyone waits together while the internet is away
+  const reconnect = () => {
+    if (!waiting) { waiting = waitForServer().then((ok) => { waiting = null; if (!ok) stop = "the internet connection was away for too long"; paint(); }); paint(); }
+    return waiting;
+  };
+  async function send(list) {               // list: [{f, blob}]
+    const tries = list.length > 1 ? 1 : 6;
+    let why = "";
+    for (let n = 0; n < tries && !stop; n++) {
+      const id = ++seq, fd = new FormData();
+      list.forEach((x) => fd.append("files", x.blob, x.f.name));
+      try {
+        const r = await postWithProgress(`/api/albums/${aid}/photos`, fd, (loaded) => { inFlight.set(id, loaded); paint(); });
+        inFlight.delete(id);
+        added += r.added; dupes += r.duplicates; refused.push(...r.rejected);
+        return settle(list.map((x) => x.f), true);
+      } catch (e) {
+        inFlight.delete(id);
+        why = e.message;
+        if (e.status === 507) stop = "the server's disk is full";
+        else if (e.status === 401 || e.status === 403) stop = "you were signed out. Sign in and choose the photos again";
+        else if (e.status && e.status < 500 && e.status !== 429) break;     // a real "no": asking again won't help
+        else if (!e.status) await reconnect();
+        if (!stop && list.length === 1) await sleep(1500 * (n + 1));
+      }
+    }
+    if (list.length > 1 && !stop) { for (const x of list) await send([x]); return; }
+    list.forEach((x) => lost.push({ f: x.f, why: stop || why }));
+    settle(list.map((x) => x.f), false);
+  }
   async function lane() {
     while (next < batches.length) {
-      const id = next++, b = batches[id];
-      const fd = new FormData();
-      b.forEach((f) => fd.append("files", f, f.name));
-      let ok = false;
-      for (let attempt = 0; attempt < 5 && !ok; attempt++) {
-        try {
-          const r = await postWithProgress(`/api/albums/${aid}/photos`, fd, (loaded) => { inFlight.set(id, loaded); paint(); });
-          added += r.added; dupes += r.duplicates; rejected += r.rejected.length;
-          ok = true;
-        } catch (e) {
-          lastError = e.message;
-          inFlight.delete(id);
-          if (e.status && e.status < 500 && e.status !== 429) break;   // a real "no": don't retry
-          await sleep(2000 * 2 ** attempt);                             // 2, 4, 8, 16 s
-        }
+      const b = batches[next++], ready = [];
+      if (stop) { b.forEach((f) => lost.push({ f, why: stop })); continue; }
+      for (const f of b) {
+        const blob = await readPhoto(f);
+        if (blob) ready.push({ f, blob });
+        else { unreadable.push(f); settle([f], false); }
       }
-      if (!ok) failed += b.length;
-      inFlight.delete(id);
-      uploadState.bytesDone += b.reduce((s, f) => s + f.size, 0);
-      uploadState.sent += b.length;
-      paint();
+      if (ready.length) await send(ready);
     }
   }
-  await Promise.all([lane(), lane()]);
+  await Promise.all([lane(), lane(), lane()]);
   removeEventListener("beforeunload", guard);
+  document.removeEventListener("visibilitychange", awake);
+  if (lock) lock.release().catch(() => {});
   const skipped = uploadState.skipped;
   uploadState = null;
   const parts = [`${plural(added, "photo")} added`];
   if (skipped || dupes) parts.push(`${skipped + dupes} already here`);
-  if (rejected) parts.push(`${rejected} skipped`);
-  if (failed) parts.push(`${failed} not sent`);
-  toast(parts.join(" · "), !!failed);
-  if (failed) {
-    sheet(`<h3>Some photos weren't sent</h3>
-      <p class="muted">${plural(failed, "photo")} didn't reach the server${lastError ? ` (${esc(lastError)})` : ""}.</p>
-      <p class="muted">Choose the same photos again. Photos that already arrived are skipped automatically, so only the missing ones are sent.</p>
-      <div class="row" style="justify-content:flex-end"><button class="btn primary" data-close>OK</button></div>`,
-      { onOpen: (el, close) => { $("[data-close]", el).onclick = close; } });
-  }
+  const missed = unreadable.length + lost.length + refused.length;
+  if (missed) parts.push(`${missed} not added`);
+  toast(parts.join(" · "), !!missed);
   after();
+  if (missed || other.length) uploadReport(aid, after, { unreadable, lost, refused, other });
+}
+
+// Says exactly which photos are missing, why, and what to do about each kind.
+function uploadReport(aid, after, { unreadable = [], lost = [], refused = [], other = [] }) {
+  const names = (list) => `<div class="up-names">${list.map((n) => `<div>${esc(n)}</div>`).join("")}</div>`;
+  const n = unreadable.length + lost.length + refused.length;
+  const why = [...new Set(lost.map((x) => x.why))].join("; ");
+  const text = [
+    ...unreadable.map((f) => `${f.name} - could not be opened on this computer`),
+    ...lost.map((x) => `${x.f.name} - not sent: ${x.why}`),
+    ...refused.map((r) => `${r.file} - ${r.reason}`),
+    ...other.map((f) => `${f.name} - not a photo type the site can read`)].join("\r\n");
+  sheet(`<h3>${n ? `${plural(n, "photo")} not added` : `${plural(other.length, "file")} left out`}</h3>
+    <p class="muted">Everything else is safely in the album.</p>
+    ${lost.length ? `<div class="up-why"><b>${plural(lost.length, "photo")} not sent</b><p class="muted">Reason: ${esc(why)}.</p>${names(lost.map((x) => x.f.name))}
+      <button class="btn small" data-again>${I.refresh} Try these again</button></div>` : ""}
+    ${unreadable.length ? `<div class="up-why"><b>${plural(unreadable.length, "photo")} couldn't be opened on this computer</b>
+      <p class="muted">The photo was moved or renamed, is on a card or phone that was unplugged, or is only in OneDrive. Copy these photos to a normal folder, such as one on your Desktop, then choose them again.</p>${names(unreadable.map((f) => f.name))}</div>` : ""}
+    ${refused.length ? `<div class="up-why"><b>${plural(refused.length, "photo")} the site couldn't accept</b>${names(refused.map((r) => `${r.file}: ${r.reason}`))}</div>` : ""}
+    ${other.length ? `<div class="up-why"><b>${plural(other.length, "file")} of another type</b><p class="muted">The site reads JPG, PNG, WEBP, HEIC, TIFF and BMP. Camera RAW files and videos need to be saved as JPG first.</p>${names(other.map((f) => f.name))}</div>` : ""}
+    <div class="row" style="justify-content:flex-end;margin-top:14px"><button class="btn ghost" data-list>${I.down} Save this list</button><button class="btn primary" data-close>OK</button></div>`,
+    { onOpen: (el, close) => {
+      $("[data-close]", el).onclick = close;
+      $("[data-list]", el).onclick = () => {
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(new Blob([text], { type: "text/plain" }));
+        a.download = "photos not added.txt"; a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+      };
+      if ($("[data-again]", el)) $("[data-again]", el).onclick = () => { close(); uploadFiles(aid, lost.map((x) => x.f), after); };
+    } });
 }
 
 async function renderPeople(aid, canEdit) {

@@ -5,6 +5,7 @@ Run:  python -m uvicorn app:app --host 0.0.0.0 --port 8000
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import hmac
 import io
@@ -14,7 +15,9 @@ import logging
 import os
 import re
 import secrets
+import shutil
 import smtplib
+import sqlite3
 import threading
 import time
 import zipfile
@@ -24,6 +27,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+from fastapi.concurrency import run_in_threadpool
 from fastapi import Body, Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -38,7 +42,7 @@ log = logging.getLogger("facesort")
 BASE = Path(__file__).parent
 STATIC = BASE / "static"
 ALLOWED_EXT = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif", ".bmp", ".tif", ".tiff"}
-MAX_FILE_MB = int(os.getenv("FACESORT_MAX_FILE_MB", "40"))
+MAX_FILE_MB = int(os.getenv("FACESORT_MAX_FILE_MB", "100"))
 DEFAULT_DAYS = int(os.getenv("FACESORT_RETENTION_DAYS", "30"))
 SESSION_HOURS = int(os.getenv("FACESORT_SESSION_HOURS", "72"))
 FORCE_SECURE = os.getenv("FACESORT_SECURE_COOKIES", "") == "1"   # set to 1 on an HTTPS server
@@ -383,10 +387,48 @@ def delete_album(aid: int, s: Session = Depends(session)):
 
 
 # ----------------------------------------------------------------- upload
+KEEP_FREE = int(float(os.getenv("FACESORT_KEEP_FREE_GB", "2")) * 1024 ** 3)   # never fill the disk completely
+
+
+def _room() -> int:
+    """Bytes that can still be stored before the server's disk counts as full."""
+    return max(0, shutil.disk_usage(db.DATA_DIR).free - KEEP_FREE)
+
+
+def _store_photo(aid: int, adir: Path, name: str, ext: str, data: bytes) -> str:
+    """Save one photo: returns "" when added, "dupe" when already here, or why it was refused."""
+    sha = hashlib.sha1(data).hexdigest()
+    if db.q1("SELECT 1 FROM photos WHERE album_id=? AND sha1=?", aid, sha):
+        return "dupe"
+    try:
+        from PIL import Image
+        Image.open(io.BytesIO(data)).verify()
+    except Exception:
+        return "File is damaged or not an image"
+    # write to a temporary name first, so a half-written photo can never appear in the album
+    tmp = adir / "originals" / f".{sha}.{secrets.token_hex(4)}.part"
+    try:
+        tmp.write_bytes(data)
+        with db.tx() as c:
+            cur = c.execute("INSERT INTO photos(album_id, filename, ext, sha1, size, created) VALUES (?,?,?,?,?,?)",
+                            (aid, name, ext, sha, len(data), time.time()))
+            os.replace(tmp, adir / "originals" / f"{cur.lastrowid}{ext}")
+    except sqlite3.IntegrityError:      # the same photo arrived twice at the same moment
+        return "dupe"
+    except OSError as e:
+        log.error("could not store a photo: %s", e)
+        raise HTTPException(507 if e.errno == errno.ENOSPC else 500,
+                            "The server's disk is full" if e.errno == errno.ENOSPC else "The server could not save the photo")
+    finally:
+        tmp.unlink(missing_ok=True)
+    return ""
+
+
 @app.post("/api/albums/{aid}/photos")
 async def upload(aid: int, files: list[UploadFile] = File(...), s: Session = Depends(session)):
     need_album(s, aid, edit=True)
     adir = db.album_dir(aid)
+    await run_in_threadpool(db.settle_if_new_session, aid)
     added, dupes, rejected = 0, 0, []
     for f in files:
         name = Path(f.filename or "photo.jpg").name[:150]
@@ -394,26 +436,21 @@ async def upload(aid: int, files: list[UploadFile] = File(...), s: Session = Dep
         if ext not in ALLOWED_EXT:
             rejected.append({"file": name, "reason": "Not a photo format we can read"})
             continue
-        data = await f.read()
-        if len(data) > MAX_FILE_MB * 1024 * 1024:
+        if (f.size or 0) > MAX_FILE_MB * 1024 * 1024:
             rejected.append({"file": name, "reason": f"Larger than {MAX_FILE_MB} MB"})
             continue
-        sha = hashlib.sha1(data).hexdigest()
-        if db.q1("SELECT 1 FROM photos WHERE album_id=? AND sha1=?", aid, sha):
-            dupes += 1
-            continue
-        try:
-            from PIL import Image
-            Image.open(io.BytesIO(data)).verify()
-        except Exception:
-            rejected.append({"file": name, "reason": "File is damaged or not an image"})
-            continue
-        with db.tx() as c:
-            cur = c.execute("INSERT INTO photos(album_id, filename, ext, sha1, size, created) VALUES (?,?,?,?,?,?)",
-                            (aid, name, ext, sha, len(data), time.time()))
-            (adir / "originals" / f"{cur.lastrowid}{ext}").write_bytes(data)
-        added += 1
+        if _room() < (f.size or 0):
+            raise HTTPException(507, "The server's disk is full")
+        data = await f.read()
+        # off the main loop, so the site stays quick for everyone during big uploads
+        res = await run_in_threadpool(_store_photo, aid, adir, name, ext, data)
         del data
+        if res == "dupe":
+            dupes += 1
+        elif res:
+            rejected.append({"file": name, "reason": res})
+        else:
+            added += 1
     worker.wake()
     return {"added": added, "duplicates": dupes, "rejected": rejected}
 
@@ -435,7 +472,7 @@ def already_uploaded(aid: int, body: dict = Body(...), s: Session = Depends(sess
             continue
         if key in have:
             out.append(i)
-    return {"have": out}
+    return {"have": out, "room": _room(), "max_file": MAX_FILE_MB * 1024 * 1024}
 
 
 # ----------------------------------------------------------------- people
@@ -684,7 +721,7 @@ def unclear(aid: int, s: Session = Depends(session)):
 @app.post("/api/albums/{aid}/regroup")
 def regroup(aid: int, s: Session = Depends(session)):
     need_album(s, aid, edit=True)
-    _regroup(aid)
+    worker.regroup(aid, everything=True)
     return {"ok": True}
 
 

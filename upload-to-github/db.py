@@ -111,6 +111,9 @@ def init() -> None:
         for col, sql in (("message", "TEXT"), ("subject", "TEXT")):
             if col not in {r["name"] for r in conn().execute("PRAGMA table_info(albums)")}:
                 conn().execute(f"ALTER TABLE albums ADD COLUMN {col} {sql}")
+        if "settled_face" not in acols:   # faces up to this one are already sorted: later uploads never move them
+            conn().execute("ALTER TABLE albums ADD COLUMN settled_face INTEGER NOT NULL DEFAULT 0")
+            conn().execute("UPDATE albums SET settled_face=COALESCE((SELECT MAX(id) FROM faces WHERE album_id=albums.id), 0)")
         cols = {r["name"] for r in conn().execute("PRAGMA table_info(persons)")}
         for col in ("phone", "email", "sent_at"):
             if col not in cols:   # how to reach this person, and when their link was last sent
@@ -122,6 +125,21 @@ def init() -> None:
         for r in conn().execute("SELECT id FROM persons WHERE share_pin IS NULL").fetchall():
             conn().execute("UPDATE persons SET share_pin=? WHERE id=?", (new_pin(), r["id"]))
         conn().commit()
+
+
+NEW_SESSION_AFTER = 30 * 60     # photos added this long after the last ones count as "added later"
+
+
+def settle_if_new_session(album_id: int) -> None:
+    """Called before photos are added. When the album was already filled earlier,
+    everything sorted so far is frozen: new photos may join people, never move them."""
+    import time
+    with tx() as c:
+        r = c.execute("SELECT MAX(created) t, SUM(status IN ('queued','processing')) busy FROM photos WHERE album_id=?",
+                      (album_id,)).fetchone()
+        if r["t"] and not r["busy"] and time.time() - r["t"] > NEW_SESSION_AFTER:
+            c.execute("""UPDATE albums SET settled_face=MAX(settled_face,
+                         COALESCE((SELECT MAX(id) FROM faces WHERE album_id=?), 0)) WHERE id=?""", (album_id, album_id))
 
 
 def new_pin() -> str:

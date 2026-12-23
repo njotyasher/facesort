@@ -109,13 +109,18 @@ def process_photo(row) -> None:
 _group_lock = threading.Lock()
 
 
-def regroup(album_id: int) -> None:
-    """Re-run grouping for one album, keeping names and every manual decision."""
+def regroup(album_id: int, everything: bool = False) -> None:
+    """Re-run grouping for one album, keeping names and every manual decision.
+    everything=True (the owner's "Re-run grouping" button) also looks again at faces
+    sorted in earlier uploads; people who were already sent their link never change."""
     with _group_lock:
-        _regroup(album_id)
+        _regroup(album_id, everything)
 
 
-def _regroup(album_id: int) -> None:
+def _regroup(album_id: int, everything: bool = False) -> None:
+    a = db.q1("SELECT settled_face FROM albums WHERE id=?", album_id)
+    settled = 0 if everything or not a else a["settled_face"]
+    sent = {r["id"] for r in db.q("SELECT id FROM persons WHERE album_id=? AND sent_at IS NOT NULL", album_id)}
     rows = db.q("SELECT id, photo_id, person_id, quality, emb, locked FROM faces WHERE album_id=? AND ignored=0", album_id)
     faces, fixed, previous = [], {}, {}
     for r in rows:
@@ -123,7 +128,7 @@ def _regroup(album_id: int) -> None:
                       "emb": np.frombuffer(r["emb"], dtype=np.float32)})
         if r["person_id"] is not None:
             previous[r["id"]] = r["person_id"]
-            if r["locked"]:
+            if r["locked"] or r["id"] <= settled or r["person_id"] in sent:
                 fixed[r["id"]] = r["person_id"]
     rejects = {(r["face_id"], r["person_id"]) for r in db.q(
         "SELECT r.face_id, r.person_id FROM rejects r JOIN faces f ON f.id=r.face_id WHERE f.album_id=?", album_id)}
@@ -142,7 +147,8 @@ def _regroup(album_id: int) -> None:
     result = engine.group_faces(faces, fixed, rejects, cannot)
 
     # Map new groups to existing people (so names survive), biggest overlap first.
-    named = {r["id"] for r in db.q("SELECT id FROM persons WHERE album_id=? AND name IS NOT NULL AND name<>''", album_id)}
+    named = {r["id"] for r in db.q("""SELECT id FROM persons WHERE album_id=? AND (COALESCE(name,'')<>''
+                                        OR sent_at IS NOT NULL OR phone IS NOT NULL OR email IS NOT NULL)""", album_id)}
     overlap: dict = {}
     for fid, key in result.items():
         if isinstance(key, str) and fid in previous:
@@ -160,12 +166,15 @@ def _regroup(album_id: int) -> None:
         for key in {k for k in result.values() if isinstance(k, str)}:
             if key not in mapping:
                 mapping[key] = db.new_person(c, album_id)
-        c.execute("UPDATE faces SET person_id=NULL WHERE album_id=? AND locked=0", (album_id,))
+        # only the faces this run looked at may change; fixed ones and photos added meanwhile are left alone
+        c.executemany("UPDATE faces SET person_id=NULL WHERE id=? AND locked=0",
+                      [(f["id"],) for f in faces if f["id"] not in fixed])
         for fid, key in result.items():
             pid = mapping[key] if isinstance(key, str) else key
-            c.execute("UPDATE faces SET person_id=? WHERE id=?", (pid, fid))
-        # tidy: unnamed people with no faces disappear
+            c.execute("UPDATE faces SET person_id=? WHERE id=? AND locked=0", (pid, fid))
+        # tidy: people with no faces, no name, no contact and no link sent disappear
         c.execute("""DELETE FROM persons WHERE album_id=? AND (name IS NULL OR name='')
+                     AND sent_at IS NULL AND phone IS NULL AND email IS NULL
                      AND id NOT IN (SELECT DISTINCT person_id FROM faces WHERE person_id IS NOT NULL)""", (album_id,))
         c.execute("""UPDATE persons SET cover_face_id=NULL WHERE album_id=? AND cover_face_id IS NOT NULL
                      AND cover_face_id NOT IN (SELECT id FROM faces WHERE person_id=persons.id)""", (album_id,))
